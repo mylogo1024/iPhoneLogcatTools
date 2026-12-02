@@ -1,0 +1,188 @@
+# -*- mode: python ; coding: utf-8 -*-
+"""iPhoneLogcatTools 的 PyInstaller 打包配置。
+
+相比命令行打包，spec 能精确剔除用不到的 Qt 组件：
+- QtQml/QtQuick/QtPdf/QtSvg/QtOpenGL/QtNetwork 等 framework 与对应 PySide6 绑定
+- Qt 多语言 translations（6.9MB，只用中文界面，不需要）
+- tls / networkinformation 等插件与大部分 imageformats（PNG 由 QtGui 内建支持）
+
+QtGui 实际链接依赖 QtDBus，因此 QtDBus 必须保留，否则会启动崩溃。
+"""
+from pathlib import Path
+import sys
+
+ROOT = Path(SPECPATH).resolve().parent
+ENTRY = ROOT / "scripts" / "pyinstaller_entry.py"
+NAME = "iPhoneLogcatTools"
+BUNDLE_ID = "local.iphonelogcattools"
+ICON = ROOT / "assets" / ("icon.icns" if sys.platform == "darwin" else "icon.ico")
+
+# Python 模块级排除：这些 PySide6 子模块项目里完全没用到
+EXCLUDES = [
+    # 纯本地日志工具，不联网，用不到 ssl / decimal / lzma
+    "ssl",
+    "decimal",
+    "lzma",
+    "PySide6.QtQml",
+    "PySide6.QtQuick",
+    "PySide6.QtQuickWidgets",
+    "PySide6.QtPdf",
+    "PySide6.QtPdfWidgets",
+    "PySide6.QtSvg",
+    "PySide6.QtSvgWidgets",
+    "PySide6.QtOpenGL",
+    "PySide6.QtOpenGLWidgets",
+    "PySide6.QtNetwork",
+    "PySide6.QtWebEngineCore",
+    "PySide6.QtWebEngineWidgets",
+    "PySide6.QtWebChannel",
+    "PySide6.Qt3DCore",
+    "PySide6.QtBluetooth",
+    "PySide6.QtMultimedia",
+    "PySide6.QtMultimediaWidgets",
+    "PySide6.QtPositioning",
+    "PySide6.QtSensors",
+    "PySide6.QtSerialPort",
+    "PySide6.QtSql",
+    "PySide6.QtTest",
+    "PySide6.QtCharts",
+    "PySide6.QtDataVisualization",
+    "PySide6.QtVirtualKeyboard",
+    "PySide6.QtScxml",
+    "PySide6.QtStateMachine",
+    "PySide6.QtSpatialAudio",
+    "PySide6.QtTextToSpeech",
+    "PySide6.QtRemoteObjects",
+    "PySide6.QtNfc",
+    "PySide6.QtDesigner",
+    "PySide6.QtHelp",
+    "PySide6.QtUiTools",
+    "PySide6.QtPrintSupport",
+]
+
+# 需要删除的 Qt framework（按 otool -L 确认均未被 QtCore/Gui/Widgets 依赖）
+DROP_FRAMEWORKS = (
+    "QtQml",
+    "QtQuick",
+    "QtQmlModels",
+    "QtQmlMeta",
+    "QtQmlWorkerScript",
+    "QtVirtualKeyboard",
+    "QtVirtualKeyboardQml",
+    "QtPdf",
+    "QtSvg",
+    "QtOpenGL",
+    "QtNetwork",
+    "QtQuickWidgets",
+    "QtWebEngine",
+    "QtWebChannel",
+    "Qt3D",
+    "QtMultimedia",
+    "QtPositioning",
+    "QtSensors",
+    "QtSerialPort",
+    "QtSql",
+    "QtCharts",
+    "QtDataVisualization",
+    "QtScxml",
+    "QtSpatialAudio",
+    "QtTextToSpeech",
+    "QtRemoteObjects",
+    "QtNfc",
+)
+
+# 插件：tls / networkinformation 随 QtNetwork 一起不需要；imageformats 只保留图标读取
+DROP_PLUGIN_MARKERS = (
+    "plugins/tls",
+    "plugins/networkinformation",
+    "libqpdf",
+    "libqsvg",
+    "libqwebp",
+    "libqtiff",
+    "libqgif",
+    "libqjpeg",
+    "libqtga",
+    "libqwbmp",
+    "libqmacheif",
+    "libqmacjp2",
+)
+
+
+def _should_drop(path: str) -> bool:
+    """根据路径判断该二进制/数据文件是否应当剔除。"""
+    normalized = path.replace("\\", "/")
+    for name in DROP_FRAMEWORKS:
+        if f"{name}.framework" in normalized:
+            return True
+    for marker in DROP_PLUGIN_MARKERS:
+        if marker in normalized:
+            return True
+    # Qt 多语言翻译文件，中文界面用不到
+    if "/Qt/translations/" in normalized:
+        return True
+    # 排除 ssl 模块后，libssl 也没有存在的必要（libcrypto 仍被 hashlib 使用，保留）
+    if "libssl" in normalized:
+        return True
+    # 项目不使用 zstandard，libzstd 也未被任何打包二进制链接
+    if "libzstd" in normalized:
+        return True
+    return False
+
+
+a = Analysis(
+    [str(ENTRY)],
+    pathex=[str(ROOT)],
+    binaries=[],
+    datas=[(str(ROOT / "assets" / "icon.png"), "assets")],
+    hiddenimports=[],
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=EXCLUDES,
+    noarchive=False,
+    optimize=0,
+)
+
+# 剔除 Analysis 收集进来的多余 Qt 二进制与数据
+a.binaries = [item for item in a.binaries if not _should_drop(item[0])]
+a.datas = [item for item in a.datas if not _should_drop(item[0])]
+
+pyz = PYZ(a.pure, a.zipped_data)
+
+exe = EXE(
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    name=NAME,
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    console=False,
+    disable_windowed_traceback=False,
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.zipfiles,
+    a.datas,
+    strip=False,
+    upx=False,
+    name=NAME,
+)
+
+if sys.platform == "darwin":
+    app = BUNDLE(
+        coll,
+        name=f"{NAME}.app",
+        icon=str(ICON),
+        bundle_identifier=BUNDLE_ID,
+        info_plist={
+            # 固定浅色外观，替代之前的 plutil 后处理
+            "NSRequiresAquaSystemAppearance": True,
+            "CFBundleName": NAME,
+            "CFBundleDisplayName": NAME,
+        },
+    )

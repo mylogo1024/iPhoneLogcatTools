@@ -46,6 +46,14 @@ def main() -> int:
     dist = Path(args.dist).resolve()
     work = Path(args.work).resolve()
 
+    if not SPEC.is_file():
+        print(
+            f"[build] 未找到打包配置：{SPEC}\n"
+            "       请确认 scripts/iPhoneLogcatTools.spec 已随仓库一起提交。",
+            file=sys.stderr,
+        )
+        return 1
+
     command = [
         sys.executable,
         "-m",

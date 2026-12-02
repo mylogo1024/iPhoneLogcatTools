@@ -6,7 +6,9 @@ __pycache__/
 *.txt.log
 build/
 dist/
+# PyInstaller 自动生成的 spec 忽略，但项目自己的打包配置必须跟踪
 *.spec
+!scripts/*.spec
 *.egg-info/
 .qa/
 upload/
