@@ -2,6 +2,8 @@
 
 跨平台（macOS / Windows / Linux）日志查看器，同时支持 **Android logcat** 与 **iPhone / iPad syslog**。
 
+![界面预览](picture/image.png)
+
 ## 功能
 
 - 平台一键切换：Android / iOS；设备列表在后台探测并每 15 秒自动刷新，不阻塞界面
