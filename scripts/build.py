@@ -27,7 +27,20 @@ def executable_path(dist: Path, name: str) -> Path:
     return dist / name / name
 
 
+def _enable_utf8_output() -> None:
+    """Windows 控制台默认 cp1252，打印中文会抛 UnicodeEncodeError 并让打包以失败退出。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            pass
+
+
 def main() -> int:
+    _enable_utf8_output()
     parser = argparse.ArgumentParser(description="打包 iPhoneLogcatTools 可执行程序")
     parser.add_argument("--dist", default=str(ROOT / "dist"), help="产物输出目录")
     parser.add_argument("--work", default=str(ROOT / "build"), help="中间文件目录")
