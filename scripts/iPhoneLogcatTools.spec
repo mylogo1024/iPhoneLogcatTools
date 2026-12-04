@@ -160,6 +160,8 @@ exe = EXE(
     strip=False,
     upx=False,
     console=False,
+    # Windows 的 EXE 图标；macOS 由下面的 BUNDLE 写入 .icns
+    icon=str(ICON) if sys.platform == "win32" else None,
     disable_windowed_traceback=False,
 )
 

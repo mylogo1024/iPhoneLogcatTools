@@ -70,7 +70,7 @@ class LogModel(QAbstractTableModel):
     def rowCount(self, parent=QModelIndex()) -> int:
         if parent.isValid():
             return 0
-        return len(self._visible) - self._offset
+        return max(0, len(self._visible) - self._offset)
 
     def columnCount(self, parent=QModelIndex()) -> int:
         return len(HEADERS)
@@ -156,7 +156,6 @@ class LogModel(QAbstractTableModel):
         if not entries:
             return
 
-        removed = 0
         added: list[LogEntry] = []
         learned = False
         for entry in entries:
@@ -170,17 +169,6 @@ class LogModel(QAbstractTableModel):
             entry.extra_lines = None
             entry.display_time = format_timestamp(entry.timestamp, self._time_format)
             merged = self._merge_multiline and self._absorb(entry)
-
-            if not merged and len(self._all) >= self._capacity:
-                old = self._all.popleft()
-                self._est_bytes -= old.disk_size
-                if self._heads and self._heads[0] is old:
-                    self._heads.popleft()
-                if old is self._tail:
-                    self._tail = None
-                if old.visible:
-                    removed += 1
-                    old.visible = False
 
             self._all.append(entry)
             if merged:
@@ -207,10 +195,32 @@ class LogModel(QAbstractTableModel):
             if matched:
                 added.append(entry)
 
-        if removed:
-            self.beginRemoveRows(QModelIndex(), 0, removed - 1)
-            self._offset += removed
-            self.endRemoveRows()
+        # 续行也占容量：整批写入后统一淘汰最旧的物理行，避免长堆栈把上限撑破
+        evicted: list[LogEntry] = []
+        while len(self._all) > self._capacity:
+            old = self._all.popleft()
+            evicted.append(old)
+            self._est_bytes -= old.disk_size
+            if self._heads and self._heads[0] is old:
+                self._heads.popleft()
+            if old is self._tail:
+                self._tail = None
+
+        if evicted:
+            gone = {id(entry) for entry in evicted}
+            added = [entry for entry in added if id(entry) not in gone]
+            # 只有仍在视图里的那部分才需要通知 Qt；_offset 之前的行早已移除
+            removed = 0
+            while (
+                self._offset + removed < len(self._visible)
+                and id(self._visible[self._offset + removed]) in gone
+            ):
+                self._visible[self._offset + removed].visible = False
+                removed += 1
+            if removed:
+                self.beginRemoveRows(QModelIndex(), 0, removed - 1)
+                self._offset += removed
+                self.endRemoveRows()
 
         if added:
             start = self.rowCount()
@@ -289,6 +299,10 @@ class LogModel(QAbstractTableModel):
         self._time_format = pattern
         for entry in self._all:
             entry.display_time = format_timestamp(entry.timestamp, pattern)
+        if self._query.uses_time:
+            # time: 按显示时间匹配，格式变了必须重新判定可见性
+            self.rebuild_filter()
+            return
         if self.rowCount():
             self.dataChanged.emit(
                 self.index(0, COL_TIME), self.index(self.rowCount() - 1, COL_TIME), []
@@ -325,7 +339,12 @@ class LogModel(QAbstractTableModel):
     def set_capacity(self, capacity: int) -> None:
         self._capacity = max(1, int(capacity))
         while len(self._all) > self._capacity:
-            self._all.popleft()
+            old = self._all.popleft()
+            self._est_bytes -= old.disk_size
+            if self._heads and self._heads[0] is old:
+                self._heads.popleft()
+            if old is self._tail:
+                self._tail = None
         # 直接裁剪 _all 后合并头可能失效，交给 rebuild_filter 重建
         self._merges_current = False
         self.rebuild_filter()
@@ -403,7 +422,24 @@ class LogModel(QAbstractTableModel):
             return
         # 未按应用筛选、查询也不看包名时，包名只改变进程列显示；
         # 整表 reset 会丢掉滚动位置和选中状态，这里只刷新该列
+        self._sync_packages_from_history()
         self._refresh_process_column()
+
+    def _sync_packages_from_history(self) -> None:
+        """把新学到的包名补回旧日志：搜索和导出都读 entry.package。"""
+        if not self._pid_history:
+            return
+        for entry in self._all:
+            if entry.package:
+                continue
+            name = self._pid_history.get(entry.pid)
+            if not name:
+                continue
+            entry.package = name
+            # 保存行里多了 " [包名]"，估算字节数要同步
+            delta = len(f" [{name}]".encode("utf-8"))
+            entry.disk_size += delta
+            self._est_bytes += delta
 
     def _refresh_process_column(self) -> None:
         if self.rowCount():
@@ -415,11 +451,19 @@ class LogModel(QAbstractTableModel):
 
     def reset_pid_maps(self) -> None:
         """换设备/换平台时清空 PID 归属，避免新设备复用旧 PID 时张冠李戴。"""
+        previous = self._pid_history
+        for entry in self._all:
+            # 日志自身携带的进程名（iOS）不受影响；只清由 PID 映射/崩溃块补上的归属
+            if entry.package and previous.get(entry.pid) == entry.package:
+                entry.package = ""
         self._pid_map = {}
         self._pid_history = {}
+        # 包名变了，format_line 的字节数和合并结构都要重算
+        self._merges_current = False
         if self._app_set or self._query.uses_package:
             self.rebuild_filter()
         else:
+            self._rebuild_merges()
             self._refresh_process_column()
 
     def rebuild_filter(self) -> None:

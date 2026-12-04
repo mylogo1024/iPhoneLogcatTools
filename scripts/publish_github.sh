@@ -101,8 +101,14 @@ echo "[publish] 推送到 origin/$branch"
 git push -u origin "$branch"
 
 if [[ "$PUSH_TAGS" -eq 1 ]]; then
-  echo "[publish] 推送 tag"
-  git push origin --tags
+  # 只推当前版本标签：每个 v* tag 都会触发三平台构建，不能把历史标签重推一遍
+  tag="$(git describe --tags --abbrev=0 HEAD 2>/dev/null || true)"
+  if [[ -n "$tag" ]]; then
+    echo "[publish] 推送 tag：$tag"
+    git push origin "$tag"
+  else
+    echo "[publish] 当前提交没有版本 tag，跳过推送"
+  fi
 fi
 
 web=""

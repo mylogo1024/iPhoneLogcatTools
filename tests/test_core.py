@@ -519,6 +519,108 @@ class CoreTest(unittest.TestCase):
         model.set_levels(list("VDIWEF-"))
         self.assertEqual(model.rowCount(), 3)
 
+    def test_append_entries_enforces_capacity_with_valid_rows(self) -> None:
+        model = LogModel(capacity=2)
+        bad: list[tuple[int, int]] = []
+        model.rowsAboutToBeInserted.connect(
+            lambda parent, first, last: bad.append((first, last)) if first < 0 else None
+        )
+        model.rowsAboutToBeRemoved.connect(
+            lambda parent, first, last: bad.append((first, last)) if first < 0 else None
+        )
+        model.append_entries([self.make_entry(i, message=f"hello {i}") for i in range(5)])
+        self.assertEqual(bad, [])
+        self.assertEqual(model.total_count(), 2)
+        self.assertEqual(model.rowCount(), 2)
+        self.assertEqual(
+            model.estimated_bytes(),
+            sum(len(entry.format_line().encode("utf-8")) + 1 for entry in model.all_entries()),
+        )
+
+    def test_merged_continuations_count_toward_capacity(self) -> None:
+        model = LogModel(capacity=2)
+        model.append_entries([parse_logcat_line("11-27 16:58:51.485 100 100 I Tag: head", 0)])
+        model.append_entries(
+            [
+                parse_logcat_line(
+                    f"11-27 16:58:51.{i + 1:03d} 100 100 I Tag:   at a.b{i}(C.java:1)", i + 1
+                )
+                for i in range(10)
+            ]
+        )
+        self.assertLessEqual(model.total_count(), 2)
+        self.assertEqual(
+            model.estimated_bytes(),
+            sum(len(entry.format_line().encode("utf-8")) + 1 for entry in model.all_entries()),
+        )
+
+    def test_level_field_accepts_regex(self) -> None:
+        model = LogModel(capacity=10)
+        self.assertEqual(model.set_query("level:/E|F/"), "")
+        model.append_entries([self.make_entry(0, "E"), self.make_entry(1, "I")])
+        self.assertEqual(model.rowCount(), 1)
+
+    def test_leading_or_is_an_operator(self) -> None:
+        model = LogModel(capacity=10)
+        self.assertEqual(model.set_query("| crash"), "")
+        model.append_entries([self.make_entry(0, message="crash here")])
+        self.assertEqual(model.rowCount(), 1)
+
+    def test_time_query_follows_display_format(self) -> None:
+        model = LogModel(capacity=10)
+        model.set_query("time:12:00")
+        model.append_entries([self.make_entry(0)])
+        self.assertEqual(model.rowCount(), 1)
+        model.set_time_format("YYYY-MM-DD")
+        self.assertEqual(model.rowCount(), 0)
+
+    def test_pid_map_refresh_updates_search_and_export(self) -> None:
+        model = LogModel(capacity=10)
+        model.append_entries([self.make_entry(0)])
+        model.set_pid_map({100: "com.demo.app"})
+        self.assertEqual(model.find("com.demo.app"), 0)
+        self.assertIn("[com.demo.app]", model.entry_at(0).format_line())
+        self.assertEqual(
+            model.estimated_bytes(),
+            sum(len(entry.format_line().encode("utf-8")) + 1 for entry in model.all_entries()),
+        )
+
+    def test_reset_pid_maps_clears_learned_package_only(self) -> None:
+        model = LogModel(capacity=10)
+        model.append_entries([self.make_entry(0)])
+        model.set_pid_map({100: "com.demo.app"})
+        model.append_entries(
+            [parse_ios_line("Nov 27 17:38:03.453733 DemoApp[100] <Error>: ios", 1)]
+        )
+        model.reset_pid_maps()
+        self.assertEqual(model.entry_at(0).package, "")
+        self.assertEqual(model.entry_at(1).package, "DemoApp")
+
+    def test_set_capacity_keeps_size_estimate(self) -> None:
+        model = LogModel(capacity=5)
+        model.append_entries([self.make_entry(i) for i in range(5)])
+        model.set_capacity(2)
+        self.assertEqual(model.total_count(), 2)
+        self.assertEqual(
+            model.estimated_bytes(),
+            sum(len(entry.format_line().encode("utf-8")) + 1 for entry in model.all_entries()),
+        )
+
+    def test_worker_results_carry_generation_token(self) -> None:
+        from app.core import tasks
+
+        original = tasks.resolve_packages
+        try:
+            tasks.resolve_packages = lambda adb, serial, packages: {100: "com.demo.app"}
+            signals = tasks.PackageSignals()
+            seen: list[tuple[int, object]] = []
+            signals.resolved.connect(lambda token, result: seen.append((token, result)))
+            worker = tasks.PackageResolver("adb", "serial", ["all"], signals, token=7)
+            worker.run()
+            self.assertEqual(seen, [(7, {100: "com.demo.app"})])
+        finally:
+            tasks.resolve_packages = original
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,6 +6,7 @@ import sys
 import time
 
 from PySide6.QtCore import (
+    QByteArray,
     QEvent,
     QPoint,
     QPointF,
@@ -599,6 +600,9 @@ class MainWindow(QMainWindow):
         self._app_signals.listed.connect(self.on_apps_listed)
         self._known_apps: set[str] = set()
         self._apps_device = ""
+        # 设备/平台切换时递增，使在途的后台结果自动失效
+        self._app_token = 0
+        self._resolve_token = 0
         self._save_worker: SaveWorker | None = None
         self._save_signals = SaveSignals(self)
         self._save_signals.succeeded.connect(self.on_save_succeeded)
@@ -1118,7 +1122,7 @@ class MainWindow(QMainWindow):
 
     def _load_settings(self) -> None:
         geometry = self.settings.value("geometry")
-        if geometry:
+        if isinstance(geometry, QByteArray) and not geometry.isEmpty():
             self.restoreGeometry(geometry)
 
         # 先恢复上次手工指定的工具路径，失效时再退回自动探测
@@ -1133,9 +1137,11 @@ class MainWindow(QMainWindow):
         self.adb_edit.setText(self._tool_paths[PLATFORM_ANDROID])
         self.adb_edit.setCursorPosition(0)
         try:
-            self._capacity = int(self.settings.value("capacity", 200_000))
+            value = int(self.settings.value("capacity", 200_000))
         except (TypeError, ValueError):
-            self._capacity = 200_000
+            value = 200_000
+        # 配置被手工改坏时也要落在「日志上限…」允许的范围内
+        self._capacity = max(1_000, min(2_000_000, value))
         # 旧版本默认是 15 万；没在「日志上限…」里手动改过的用户直接迁到 20 万
         self._capacity_explicit = self.settings.value("capacity_explicit", False, bool)
         if not self._capacity_explicit and self._capacity == 150_000:
@@ -1263,11 +1269,25 @@ class MainWindow(QMainWindow):
         self.settings.setValue("saved_queries", encode_saved(self._saved_queries))
         self.settings.sync()
 
-    def _on_about_to_quit(self) -> None:
-        """⌘Q / app.quit() 不触发 closeEvent，这里补做收尾再落盘。"""
-        if self.capturing:
-            self.stop_capture()
+    def _shutdown(self) -> None:
+        """closeEvent 与 ⌘Q 共用的收尾：先落最后一屏，再停线程，最后写配置。"""
+        if getattr(self, "_shutting_down", False):
+            return
+        self._shutting_down = True
+        self.flush_pending()
+        self._rate_timer.stop()
+        self._device_timer.stop()
+        self._pid_timer.stop()
+        self._flush_timer.stop()
+        self._row_timer.stop()
+        self.stop_capture()
+        if not self.thread_pool.waitForDone(4000):
+            self.status_bar.showMessage("采集进程响应缓慢，已在后台退出。")
         self._save_settings()
+
+    def _on_about_to_quit(self) -> None:
+        """⌘Q / app.quit() 不触发 closeEvent，这里补做同样的收尾。"""
+        self._shutdown()
 
     def _sync_tool_paths(self) -> None:
         """把输入框内容记到当前平台；iOS 同时同步采集工具路径。"""
@@ -1298,6 +1318,10 @@ class MainWindow(QMainWindow):
         self.tool_label.setToolTip(
             "iOS 采集工具 idevicesyslog" if is_ios else "Android 调试工具 adb"
         )
+        self._app_token += 1
+        self._resolve_token += 1
+        self._app_worker = None
+        self._resolver_worker = None
         self.model.reset_pid_maps()
         self.model.set_apps([])
         self._remember_query()
@@ -1493,15 +1517,18 @@ class MainWindow(QMainWindow):
     def on_batch_ready(self, entries: list) -> None:
         if not entries:
             return
+        before = len(self._pending_entries)
         self._pending_entries.extend(entries)
-        self.received_count += len(entries)
-        self.rate_count += len(entries)
 
         # 待处理量超过容量上限时丢弃最旧数据，防止界面跟不上时无界占用内存
         limit = self.model.capacity() + 5_000
         overflow = len(self._pending_entries) - limit
         if overflow > 0:
             del self._pending_entries[:overflow]
+        # 速率只统计真正留在队列里的条目
+        kept = len(self._pending_entries) - before
+        self.received_count += kept
+        self.rate_count += kept
 
         if not self._flush_timer.isActive():
             self._flush_timer.start()
@@ -1824,29 +1851,42 @@ class MainWindow(QMainWindow):
 
     def refresh_apps(self, force: bool = False) -> None:
         """后台拉取 Android 已安装应用（iOS 依赖日志中出现的进程名）。"""
-        if self.platform != PLATFORM_ANDROID or self._app_worker is not None:
-            return
-        adb_path = self._tool_paths[PLATFORM_ANDROID]
-        if not adb_path or not Path(adb_path).is_file():
+        if self.platform != PLATFORM_ANDROID:
             return
         serial = self.device_combo.currentText().strip()
-        if not serial or (not force and serial == self._apps_device):
+        if not serial:
             return
         if self._apps_device and serial != self._apps_device:
-            # 换设备后旧的应用筛选与 PID 归属都不再适用
+            # 换设备后旧的应用筛选与 PID 归属都不再适用；在途结果也要作废
+            self._app_token += 1
+            self._resolve_token += 1
+            self._app_worker = None
+            self._resolver_worker = None
             self._known_apps.clear()
             self.app_button.set_apps([])
             self.app_button.clear_selection()
             self.model.reset_pid_maps()
-        self._app_worker = AppListWorker(adb_path, serial, self._app_signals)
+            self._apps_device = ""
+        if self._app_worker is not None:
+            return
+        adb_path = self._tool_paths[PLATFORM_ANDROID]
+        if not adb_path or not Path(adb_path).is_file():
+            return
+        if not force and serial == self._apps_device:
+            return
+        self._app_token += 1
+        self._apps_device = serial
+        self._app_worker = AppListWorker(
+            adb_path, serial, self._app_signals, token=self._app_token
+        )
         self.thread_pool.start(self._app_worker)
 
-    @Slot(str, object)
-    def on_apps_listed(self, serial: str, names: object) -> None:
-        self._app_worker = None
-        if self.platform != PLATFORM_ANDROID:
+    @Slot(int, object)
+    def on_apps_listed(self, token: int, names: object) -> None:
+        if token != self._app_token or self.platform != PLATFORM_ANDROID:
+            # 旧设备/旧平台的列表迟到了，不能用它污染当前设备
             return
-        self._apps_device = serial
+        self._app_worker = None
         self._known_apps.update(str(name) for name in names if name)
         self.app_button.set_apps(sorted(self._known_apps))
 
@@ -1867,11 +1907,13 @@ class MainWindow(QMainWindow):
         if not adb_path or not Path(adb_path).is_file():
             return
         self._last_resolve = time.monotonic()
+        self._resolve_token += 1
         self._resolver_worker = PackageResolver(
             adb_path,
             self.device_combo.currentText().strip(),
             ["all"],
             self._resolver_signals,
+            token=self._resolve_token,
         )
         self.thread_pool.start(self._resolver_worker)
 
@@ -1884,8 +1926,10 @@ class MainWindow(QMainWindow):
         if any(entry.pid and not self.model.knows_pid(entry.pid) for entry in entries):
             self.resolve_packages()
 
-    @Slot(object)
-    def on_packages_resolved(self, pid_map: dict) -> None:
+    @Slot(int, object)
+    def on_packages_resolved(self, token: int, pid_map: dict) -> None:
+        if token != self._resolve_token or self.platform != PLATFORM_ANDROID:
+            return
         self._resolver_worker = None
         normalized = {int(pid): str(name) for pid, name in pid_map.items()}
         if normalized != self.model.pid_map():
@@ -2181,13 +2225,5 @@ class MainWindow(QMainWindow):
             self._schedule_row_adjust()
 
     def closeEvent(self, event) -> None:
-        self._save_settings()
-        self._rate_timer.stop()
-        self._device_timer.stop()
-        self._pid_timer.stop()
-        self._flush_timer.stop()
-        self._row_timer.stop()
-        self.stop_capture()
-        if not self.thread_pool.waitForDone(4000):
-            self.status_bar.showMessage("采集进程响应缓慢，已在后台退出。")
+        self._shutdown()
         super().closeEvent(event)

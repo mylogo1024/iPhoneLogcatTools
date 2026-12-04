@@ -107,6 +107,13 @@ def main() -> int:
     _use_light_theme(app)
     _set_app_icon(app)
 
+    if "--self-test" in sys.argv[1:]:
+        # CI 冒烟测试：真实构造 QApplication + 主窗口，能发现打包漏插件等问题。
+        # 不调用 close()，避免冒烟测试把默认配置写进用户（或 CI runner）的真实设置。
+        MainWindow()
+        print("self-test ok")
+        return 0
+
     window = MainWindow()
     window.show()
     _install_signal_handlers(app, window)

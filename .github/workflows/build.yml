@@ -66,16 +66,18 @@ jobs:
           sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libdbus-1-3
       - name: 打包
         run: python scripts/build.py
-      - name: 冒烟测试（--version）
+      - name: 冒烟测试（--version / --self-test）
         shell: bash
+        env:
+          QT_QPA_PLATFORM: offscreen
         run: |
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            "dist/iPhoneLogcatTools.app/Contents/MacOS/iPhoneLogcatTools" --version
-          elif [ "$RUNNER_OS" = "Windows" ]; then
-            "dist/iPhoneLogcatTools/iPhoneLogcatTools.exe" --version
-          else
-            "dist/iPhoneLogcatTools/iPhoneLogcatTools" --version
-          fi
+          case "$RUNNER_OS" in
+            macOS) exe="dist/iPhoneLogcatTools.app/Contents/MacOS/iPhoneLogcatTools" ;;
+            Windows) exe="dist/iPhoneLogcatTools/iPhoneLogcatTools.exe" ;;
+            *) exe="dist/iPhoneLogcatTools/iPhoneLogcatTools" ;;
+          esac
+          "$exe" --version
+          "$exe" --self-test
       - name: 压缩产物
         shell: bash
         run: |

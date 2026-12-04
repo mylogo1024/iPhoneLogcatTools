@@ -45,7 +45,8 @@ class SaveWorker(QRunnable):
 
 
 class PackageSignals(QObject):
-    resolved = Signal(object)
+    # token 用于丢弃设备/平台切换前发出的旧结果
+    resolved = Signal(int, object)
 
 
 class PackageResolver(QRunnable):
@@ -57,6 +58,7 @@ class PackageResolver(QRunnable):
         serial: str,
         packages: list[str],
         signals: PackageSignals | None = None,
+        token: int = 0,
     ) -> None:
         super().__init__()
         self.setAutoDelete(False)
@@ -64,15 +66,16 @@ class PackageResolver(QRunnable):
         self._adb_path = adb_path
         self._serial = serial
         self._packages = packages
+        self._token = token
 
     @Slot()
     def run(self) -> None:
         result = resolve_packages(self._adb_path, self._serial, self._packages)
-        self.signals.resolved.emit(result)
+        self.signals.resolved.emit(self._token, result)
 
 
 class AppListSignals(QObject):
-    listed = Signal(str, object)
+    listed = Signal(int, object)
 
 
 class AppListWorker(QRunnable):
@@ -83,12 +86,14 @@ class AppListWorker(QRunnable):
         adb_path: str,
         serial: str,
         signals: AppListSignals | None = None,
+        token: int = 0,
     ) -> None:
         super().__init__()
         self.setAutoDelete(False)
         self.signals = signals or AppListSignals()
         self._adb_path = adb_path
         self._serial = serial
+        self._token = token
 
     @Slot()
     def run(self) -> None:
@@ -96,7 +101,7 @@ class AppListWorker(QRunnable):
         if not names:
             processes = resolve_packages(self._adb_path, self._serial, ["all"]).values()
             names = [name for name in processes if looks_like_process(name)]
-        self.signals.listed.emit(self._serial, sorted(set(names)))
+        self.signals.listed.emit(self._token, sorted(set(names)))
 
 
 class DeviceListSignals(QObject):

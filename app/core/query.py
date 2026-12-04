@@ -107,6 +107,8 @@ class _Term:
         return self.needle in value
 
     def _level_hit(self, level: str) -> bool:
+        if self.pattern is not None:
+            return self.pattern.search(level) is not None
         if self.op:
             target = next(iter(self.levels or ()), "I")
             return _compare(_LEVEL_ORDER.get(level, 0), self.op, _LEVEL_ORDER.get(target, 0))
@@ -123,7 +125,7 @@ class _Term:
 class LogQuery:
     """查询表达式的匹配器；空表达式匹配全部日志。"""
 
-    __slots__ = ("text", "error", "_groups", "_uses_text")
+    __slots__ = ("text", "error", "_groups", "_uses_text", "_uses_time")
 
     def __init__(self, text: str = "") -> None:
         self.text = text
@@ -131,6 +133,7 @@ class LogQuery:
         # 顶层是「或」，每个分组内部是「与」
         self._groups: list[list[_Term]] = []
         self._uses_text = False
+        self._uses_time = False
         if text.strip():
             self._parse(text)
 
@@ -160,6 +163,11 @@ class LogQuery:
             return True
         return any(term.field == "app" for group in self._groups for term in group)
 
+    @property
+    def uses_time(self) -> bool:
+        """查询是否依赖显示时间；切换时间格式后需要重新筛选。"""
+        return self._uses_time
+
     def match(self, entry: LogEntry, app: str) -> bool:
         groups = self._groups
         if not groups:
@@ -179,9 +187,11 @@ class LogQuery:
         tokens = _tokenize(text)
         group: list[_Term] = []
         for token in tokens:
-            if token in ("|", "or", "OR") and group:
-                self._groups.append(group)
-                group = []
+            if token in ("|", "or", "OR"):
+                # 独立的 | 始终是运算符；前导或重复的 | 不能变成字面搜索词
+                if group:
+                    self._groups.append(group)
+                    group = []
                 continue
             if token in ("and", "AND"):
                 continue
@@ -204,6 +214,8 @@ class LogQuery:
                 continue
             if field is None:
                 self._uses_text = True
+            elif field == "time":
+                self._uses_time = True
             group.append(term)
         if group:
             self._groups.append(group)

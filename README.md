@@ -52,7 +52,7 @@ scripts\setup.bat              # Windows
 
 也可在界面中手动指定 `idevicesyslog` 路径。首次连接需在 iPhone 上点击「信任此电脑」。
 
-## 启动(会自动重新编译)
+## 启动（从源码运行）
 
 ```bash
 bash scripts/run.sh            # macOS / Linux
@@ -131,7 +131,9 @@ python3 -m pip install -r requirements-build.txt
 python3 scripts/build.py
 ```
 
-打包细节集中在 `scripts/iPhoneLogcatTools.spec`，会自动裁剪用不到的 Qt 组件（QtQml / QtQuick / QtPdf / QtSvg / QtOpenGL / QtNetwork、多语言 translations、tls 与多余 imageformats 等），macOS 包体积从约 103MB 降到约 66MB，并写入图标与 `NSRequiresAquaSystemAppearance`。QtDBus 是 QtGui 的真实依赖，必须保留。
+打包细节集中在 `scripts/iPhoneLogcatTools.spec`，会自动裁剪用不到的 Qt 组件（QtQml / QtQuick / QtPdf / QtSvg / QtOpenGL / QtNetwork、多语言 translations、tls 与多余 imageformats 等），macOS 包体积从约 103MB 降到约 65–70MB（随 Python / PySide6 / PyInstaller 版本浮动），并写入图标与 `NSRequiresAquaSystemAppearance`。QtDBus 是 QtGui 的真实依赖，必须保留。
+
+CI 的冒烟测试会运行 `--version` 和 `--self-test`；后者在离屏模式真实构造 `QApplication` 与主窗口，可发现打包漏收 Qt 插件之类的问题，并且不会写入用户配置。
 
 产物位置：
 
@@ -187,7 +189,9 @@ scripts/
 └── bootstrap.py          # 环境自检与启动
 assets/                   # 应用图标（icon.png / icon.icns / icon.ico）
 .github/workflows/build.yml  # CI：测试 + 三平台打包 + Release
-tests/test_core.py        # 单元测试
+tests/test_core.py        # 日志解析、容量、过滤、PID 归属等核心测试
+tests/test_query.py       # 搜索语法解析测试
+tests/test_saved_queries.py  # 常用查询编解码测试
 ```
 
 ## 测试
