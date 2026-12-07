@@ -125,8 +125,9 @@ def main() -> int:
             raise RuntimeError("self-test: 中文或正则检索失败")
         if model.rowCount() != 1:
             raise RuntimeError("self-test: 查询过滤结果异常")
+        print("self-test: 检索 ok", flush=True)
         MainWindow()
-        print("self-test ok")
+        print("self-test ok", flush=True)
         return 0
 
     window = MainWindow()

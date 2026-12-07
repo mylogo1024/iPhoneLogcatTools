@@ -779,6 +779,28 @@ class CoreTest(unittest.TestCase):
             adb_module.managed_adb_dir = original_dir
             adb_module._run = original_run
 
+    def test_run_timeout_ignores_inherited_pipe_holder(self) -> None:
+        """子进程的子孙进程占住输出句柄时，超时后必须立刻返回而不是永久阻塞。
+
+        Windows 上第一次调用 adb 会拉起常驻的 adb server，它继承管道写端；
+        之前用 subprocess.run(stdout=PIPE) 会在 kill() 后卡在 communicate()。
+        """
+        import subprocess
+        import sys
+        import time
+
+        from app.core import adb as adb_module
+
+        code = (
+            "import subprocess, sys, time;"
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(45)']);"
+            "time.sleep(45)"
+        )
+        started = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            adb_module._run([sys.executable, "-c", code], timeout=2)
+        self.assertLess(time.monotonic() - started, 20)
+
     def test_build_executable_paths_for_single_file(self) -> None:
         import importlib.util
         from pathlib import Path

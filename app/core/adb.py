@@ -13,17 +13,36 @@ import zipfile
 
 
 def _run(args: list[str], timeout: int = 8) -> subprocess.CompletedProcess[str]:
-    kwargs: dict = {
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
-        # 固定 UTF-8：打包裁剪掉了 CJK codecs，中文 Windows 的 cp936 会解码失败
-        "encoding": "utf-8",
-        "errors": "replace",
-        "timeout": timeout,
-    }
+    """运行命令并收集输出。
+
+    不能用 ``subprocess.run(stdout=PIPE)``：Windows 上第一次调用 adb 会拉起常驻的
+    adb server，它继承了管道写端；一旦命令超时，CPython 的 run() 会在 kill() 之后
+    再调用一次不带超时的 communicate()，于是永久阻塞（CI 上表现为冒烟测试挂死）。
+    这里改用临时文件收集输出，即使句柄被子进程继承也不会阻塞等待。
+    """
+    flags: dict = {"stdin": subprocess.DEVNULL}
     if os.name == "nt":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    return subprocess.run(args, **kwargs)
+        flags["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        proc = subprocess.Popen(args, stdout=out, stderr=err, **flags)
+        timed_out = False
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        out.seek(0)
+        err.seek(0)
+        # 固定 UTF-8：打包裁剪掉了 CJK codecs，中文 Windows 的 cp936 会解码失败
+        stdout = out.read().decode("utf-8", "replace")
+        stderr = err.read().decode("utf-8", "replace")
+    if timed_out:
+        raise subprocess.TimeoutExpired(args, timeout, output=stdout, stderr=stderr)
+    return subprocess.CompletedProcess(args, proc.returncode, stdout, stderr)
 
 
 def find_adb() -> str:

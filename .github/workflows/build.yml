@@ -78,11 +78,16 @@ jobs:
             *) exe="dist/iPhoneLogcatTools" ;;
           esac
           run_smoke() {
+            echo "[smoke] $1"
+            code=0
             if command -v timeout >/dev/null 2>&1; then
-              timeout 180 "$exe" "$1"
+              timeout 180 "$exe" "$1" > smoke.log 2>&1 || code=$?
             else
-              "$exe" "$1"
+              "$exe" "$1" > smoke.log 2>&1 || code=$?
             fi
+            echo "[smoke] $1 exit=$code"
+            if [ -s smoke.log ]; then cat smoke.log; fi
+            return $code
           }
           run_smoke --version
           run_smoke --self-test
