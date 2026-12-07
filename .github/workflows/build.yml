@@ -70,14 +70,22 @@ jobs:
         shell: bash
         env:
           QT_QPA_PLATFORM: offscreen
+          ILOGCAT_SKIP_ADB_DOWNLOAD: "1"
         run: |
           case "$RUNNER_OS" in
             macOS) exe="dist/iPhoneLogcatTools.app/Contents/MacOS/iPhoneLogcatTools" ;;
             Windows) exe="dist/iPhoneLogcatTools.exe" ;;
             *) exe="dist/iPhoneLogcatTools" ;;
           esac
-          "$exe" --version
-          "$exe" --self-test
+          run_smoke() {
+            if command -v timeout >/dev/null 2>&1; then
+              timeout 180 "$exe" "$1"
+            else
+              "$exe" "$1"
+            fi
+          }
+          run_smoke --version
+          run_smoke --self-test
       - name: 压缩产物
         shell: bash
         run: |
