@@ -177,11 +177,17 @@ pyz = PYZ(a.pure, a.zipped_data)
 
 # macOS 保留 .app（Dock 图标需要）；Windows/Linux 打成单文件，不产生额外目录
 onefile = sys.platform != "darwin"
+
+# Windows 上不能开 strip：PyInstaller 会去调用 PATH 里的 MSYS strip 处理 pe 文件
+# （连 api-ms-win-crt-* 这类转发桩 DLL 和 Qt 的 .pyd 都会被改写），产物加载失败后
+# 窗口版程序会弹原生错误框，进程既不退出也不输出，CI 冒烟测试因此挂死。
+STRIP = sys.platform != "win32"
+
 exe_kwargs = dict(
     name=NAME,
     debug=False,
     bootloader_ignore_signals=False,
-    strip=True,
+    strip=STRIP,
     upx=False,
     console=False,
     # Windows 的 EXE 图标；macOS 由下面的 BUNDLE 写入 .icns
@@ -202,7 +208,7 @@ else:
         a.binaries,
         a.zipfiles,
         a.datas,
-        strip=True,
+        strip=STRIP,
         upx=False,
         name=NAME,
     )
