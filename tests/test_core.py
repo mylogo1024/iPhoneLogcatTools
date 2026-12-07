@@ -622,5 +622,193 @@ class CoreTest(unittest.TestCase):
             tasks.resolve_packages = original
 
 
+    def test_download_adb_extracts_and_verifies(self) -> None:
+        import io
+        import subprocess
+        import sys
+        import tempfile
+        import zipfile
+        from pathlib import Path
+
+        from app.core import adb as adb_module
+
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as bundle:
+            bundle.writestr("platform-tools/adb", "fake-adb")
+            bundle.writestr("platform-tools/AdbWinApi.dll", "dll")
+            bundle.writestr("platform-tools/AdbWinUsbApi.dll", "dll")
+        payload = buffer.getvalue()
+
+        class FakeResponse:
+            headers = {"Content-Length": str(len(payload))}
+
+            def __init__(self) -> None:
+                self._stream = io.BytesIO(payload)
+
+            def read(self, size: int = -1) -> bytes:
+                return self._stream.read(size)
+
+            def __enter__(self) -> "FakeResponse":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        original_dir = adb_module.managed_adb_dir
+        original_open = adb_module.urllib.request.urlopen
+        original_run = adb_module._run
+        original_which = adb_module.shutil.which
+        original_archive = adb_module._ADB_ARCHIVES.get(sys.platform)
+        try:
+            # 强制走 urllib 分支，避免测试依赖本机是否安装 curl
+            adb_module.shutil.which = lambda name: None
+            with tempfile.TemporaryDirectory() as tmp:
+                adb_module.managed_adb_dir = lambda: Path(tmp) / "adb"
+                adb_module._ADB_ARCHIVES[sys.platform] = "fake.zip"
+                adb_module.urllib.request.urlopen = lambda url, timeout: FakeResponse()
+                adb_module._run = lambda args, timeout: subprocess.CompletedProcess(
+                    args, 0, "Android Debug Bridge version 1.0.41", ""
+                )
+                seen: list[tuple[int, int]] = []
+                path = adb_module.download_adb(lambda done, total: seen.append((done, total)))
+                self.assertEqual(Path(path).name, "adb.exe" if sys.platform == "win32" else "adb")
+                self.assertEqual(Path(path).read_bytes(), b"fake-adb")
+                self.assertEqual(seen[-1], (len(payload), len(payload)))
+        finally:
+            adb_module.managed_adb_dir = original_dir
+            adb_module.urllib.request.urlopen = original_open
+            adb_module._run = original_run
+            adb_module.shutil.which = original_which
+            if original_archive is None:
+                adb_module._ADB_ARCHIVES.pop(sys.platform, None)
+            else:
+                adb_module._ADB_ARCHIVES[sys.platform] = original_archive
+
+
+    def test_environment_manager_reports_missing_tools(self) -> None:
+        from unittest.mock import patch
+
+        from app.core import environment
+        from app.core.ios import IOSTools
+
+        with patch.object(environment, "find_adb", return_value=""):
+            manager = environment.EnvironmentManager(environment.PLATFORM_ANDROID)
+            self.assertEqual([status.name for status in manager.missing()], ["adb"])
+            self.assertTrue(manager.missing()[0].downloadable)
+        with patch.object(environment, "find_adb", return_value="/usr/bin/adb"):
+            self.assertEqual(
+                environment.EnvironmentManager(environment.PLATFORM_ANDROID).missing(), []
+            )
+        # 用户手动指定的路径必须被视为已满足，否则每次启动都误报缺失
+        with patch.object(environment, "find_adb", return_value=""):
+            manager = environment.EnvironmentManager(
+                environment.PLATFORM_ANDROID, current_path="/custom/adb"
+            )
+            self.assertEqual(manager.missing(), [])
+
+        tools = IOSTools("", "", "", "")
+        with patch.object(environment, "find_ios_tools", return_value=tools):
+            manager = environment.EnvironmentManager(environment.PLATFORM_IOS)
+            self.assertEqual(
+                [status.name for status in manager.missing()],
+                ["idevicesyslog", "idevice_id", "ideviceinfo"],
+            )
+            self.assertFalse(any(status.downloadable for status in manager.missing()))
+
+    def test_environment_manager_download_dispatch(self) -> None:
+        from unittest.mock import patch
+
+        from app.core import environment
+
+        manager = environment.EnvironmentManager(environment.PLATFORM_ANDROID)
+        with patch.object(environment, "download_adb", return_value="/tmp/adb") as download:
+            self.assertEqual(manager.download("adb"), "/tmp/adb")
+            download.assert_called_once()
+
+        ios = environment.EnvironmentManager(environment.PLATFORM_IOS)
+        with self.assertRaises(RuntimeError) as caught:
+            ios.download("idevicesyslog")
+        self.assertIn("暂不支持自动下载", str(caught.exception))
+
+    def test_download_failure_leaves_no_managed_adb(self) -> None:
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        from app.core import adb as adb_module
+
+        original_dir = adb_module.managed_adb_dir
+        original_which = adb_module.shutil.which
+        original_run = adb_module.subprocess.run
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                adb_module.managed_adb_dir = lambda: Path(tmp) / "adb"
+                adb_module.shutil.which = lambda name: "/usr/bin/curl"
+                adb_module.subprocess.run = lambda *a, **kw: subprocess.CompletedProcess(
+                    a[0], 22, "", "curl: (22) HTTP error"
+                )
+                with self.assertRaises(RuntimeError):
+                    adb_module.download_adb()
+                self.assertFalse((Path(tmp) / "adb" / "adb").exists())
+                self.assertEqual(adb_module.managed_adb_path(), "")
+        finally:
+            adb_module.managed_adb_dir = original_dir
+            adb_module.shutil.which = original_which
+            adb_module.subprocess.run = original_run
+
+    def test_invalid_managed_adb_is_ignored(self) -> None:
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        from app.core import adb as adb_module
+
+        original_dir = adb_module.managed_adb_dir
+        original_run = adb_module._run
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                target = Path(tmp) / "adb"
+                target.mkdir()
+                (target / "adb").write_bytes(b"broken")
+                adb_module.managed_adb_dir = lambda: target
+                adb_module._run = lambda args, timeout: subprocess.CompletedProcess(
+                    args, 1, "", "not an adb"
+                )
+                self.assertEqual(adb_module.managed_adb_path(), "")
+        finally:
+            adb_module.managed_adb_dir = original_dir
+            adb_module._run = original_run
+
+    def test_build_executable_paths_for_single_file(self) -> None:
+        import importlib.util
+        from pathlib import Path
+        from unittest.mock import patch
+
+        root = Path(__file__).resolve().parents[1]
+        module_spec = importlib.util.spec_from_file_location(
+            "build_script", root / "scripts" / "build.py"
+        )
+        assert module_spec and module_spec.loader
+        module = importlib.util.module_from_spec(module_spec)
+        module_spec.loader.exec_module(module)
+
+        dist = Path("/tmp/iphone-logcat-dist")
+        with patch.object(module.sys, "platform", "darwin"):
+            self.assertEqual(
+                module.executable_path(dist, "iPhoneLogcatTools"),
+                dist / "iPhoneLogcatTools.app/Contents/MacOS/iPhoneLogcatTools",
+            )
+        with patch.object(module.sys, "platform", "win32"):
+            self.assertEqual(
+                module.executable_path(dist, "iPhoneLogcatTools"),
+                dist / "iPhoneLogcatTools.exe",
+            )
+        with patch.object(module.sys, "platform", "linux"):
+            self.assertEqual(
+                module.executable_path(dist, "iPhoneLogcatTools"),
+                dist / "iPhoneLogcatTools",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

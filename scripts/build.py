@@ -22,9 +22,10 @@ APP_NAME = "iPhoneLogcatTools"
 def executable_path(dist: Path, name: str) -> Path:
     if sys.platform == "darwin":
         return dist / f"{name}.app" / "Contents" / "MacOS" / name
+    # Windows / Linux 是单文件产物，不再有 dist/<name>/ 目录
     if sys.platform == "win32":
-        return dist / name / f"{name}.exe"
-    return dist / name / name
+        return dist / f"{name}.exe"
+    return dist / name
 
 
 def _enable_utf8_output() -> None:
@@ -92,12 +93,26 @@ def main() -> int:
         print(f"[build] 未找到预期产物：{target}", file=sys.stderr)
         return 1
 
-    bundle = dist / f"{APP_NAME}.app" if sys.platform == "darwin" else target.parent
+    bundle = dist / f"{APP_NAME}.app" if sys.platform == "darwin" else target
+    if sys.platform == "darwin":
+        # spec 剔除了未使用的 Qt framework，但 PyInstaller 仍留下指向它们的符号链接
+        resources = bundle / "Contents" / "Resources"
+        removed = 0
+        for link in resources.iterdir():
+            if link.is_symlink() and not link.exists():
+                link.unlink()
+                removed += 1
+        if removed:
+            print(f"[build] 清理失效框架链接：{removed} 个")
     # 跳过符号链接，避免 Qt framework 的 Versions/Current 等被重复计入
-    total = sum(
-        path.stat().st_size
-        for path in bundle.rglob("*")
-        if path.is_file() and not path.is_symlink()
+    total = (
+        bundle.stat().st_size
+        if bundle.is_file()
+        else sum(
+            path.stat().st_size
+            for path in bundle.rglob("*")
+            if path.is_file() and not path.is_symlink()
+        )
     )
     print(f"[build] 完成：{target}")
     print(f"[build] 可执行文件：{target.stat().st_size / 1024 / 1024:.1f} MB")

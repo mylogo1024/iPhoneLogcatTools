@@ -29,6 +29,16 @@
 
 ## 环境准备
 
+打包版自带 Python 与 Qt，**不需要安装 Java**；源码运行只需要 Python 3.10+ 与 PySide6。
+
+程序打开时会检测当前平台的外部依赖（Android：adb；iOS：idevicesyslog / idevice_id / ideviceinfo）。检测到缺失时会弹出提示，可以选择：
+
+- **自动下载并配置**：目前 adb 支持全自动下载、校验并填入工具栏；
+- **手动指定路径**：打开系统文件对话框选择已有工具；
+- **稍后再说**：本次不处理；勾选「以后不再提示」后会关闭自动检测。
+
+iOS 的 `libimobiledevice` 在 macOS / Linux 依赖系统包管理器、Windows 只有社区构建，因此不会静默下载第三方二进制，提示里会给出对应平台的安装命令，并支持手动指定路径。
+
 ### Python 依赖
 
 ```bash
@@ -40,7 +50,9 @@ scripts\setup.bat              # Windows
 
 ### Android
 
-需要 `adb`。自动探测顺序：`ADB_PATH` → `PATH` → `ANDROID_HOME` / `ANDROID_SDK_ROOT` → 常见 SDK 目录。
+需要 `adb`。自动探测顺序：`ADB_PATH` → `PATH` → `ANDROID_HOME` / `ANDROID_SDK_ROOT` → 常见 SDK 目录 → 本工具自动下载的副本。
+
+首次进入 Android 且上面都找不到时，工具会在后台从 Google 官方源下载对应平台的 Platform-Tools，解压到用户数据目录（macOS：`~/Library/Application Support/iPhoneLogcatTools/adb`；Windows：`%APPDATA%\iPhoneLogcatTools\adb`；Linux：`$XDG_DATA_HOME/iPhoneLogcatTools/adb`），校验 `adb version` 通过后自动填入工具栏。下载依赖系统自带的 `curl`；失败时会提示手动选择路径，下次启动自动重试。设置 `ILOGCAT_SKIP_ADB_DOWNLOAD=1` 可禁用自动下载（CI 冒烟测试使用）。
 
 ### iOS（iOS 采集依赖 libimobiledevice）
 
@@ -131,7 +143,9 @@ python3 -m pip install -r requirements-build.txt
 python3 scripts/build.py
 ```
 
-打包细节集中在 `scripts/iPhoneLogcatTools.spec`，会自动裁剪用不到的 Qt 组件（QtQml / QtQuick / QtPdf / QtSvg / QtOpenGL / QtNetwork、多语言 translations、tls 与多余 imageformats 等），macOS 包体积从约 103MB 降到约 65–70MB（随 Python / PySide6 / PyInstaller 版本浮动），并写入图标与 `NSRequiresAquaSystemAppearance`。QtDBus 是 QtGui 的真实依赖，必须保留。
+打包细节集中在 `scripts/iPhoneLogcatTools.spec`，会自动裁剪用不到的 Qt 组件（QtQml / QtQuick / QtPdf / QtSvg / QtOpenGL / QtNetwork、多语言 translations、tls 与多余 imageformats 等），同时排除 `ssl` / `hashlib` 的 OpenSSL 依赖、未使用的 CJK 编解码器与 `unicodedata`，并对二进制做 strip。macOS 包体积从约 103MB 降到约 58MB（随 Python / PySide6 / PyInstaller 版本浮动），并写入图标与 `NSRequiresAquaSystemAppearance`。QtDBus 是 QtGui 的真实依赖，必须保留。
+
+三个平台的产物各自独立构建：只保留当前平台的 Qt 平台插件（macOS `libqcocoa` / Windows `qwindows` / Linux `libqxcb`）和离屏插件（供 CI 自检查），不打包其他平台的插件；adb 也是运行时按当前系统下载对应的 Platform-Tools，不会把三份 SDK 都塞进包里。
 
 CI 的冒烟测试会运行 `--version` 和 `--self-test`；后者在离屏模式真实构造 `QApplication` 与主窗口，可发现打包漏收 Qt 插件之类的问题，并且不会写入用户配置。
 
@@ -140,8 +154,10 @@ CI 的冒烟测试会运行 `--version` 和 `--self-test`；后者在离屏模�
 | 系统 | 路径 |
 | --- | --- |
 | macOS | `dist/iPhoneLogcatTools.app` |
-| Windows | `dist\iPhoneLogcatTools\iPhoneLogcatTools.exe` |
-| Linux | `dist/iPhoneLogcatTools/iPhoneLogcatTools` |
+| Windows | `dist\iPhoneLogcatTools.exe`（单文件） |
+| Linux | `dist/iPhoneLogcatTools`（单文件） |
+
+Windows / Linux 的产物是单个可执行文件，内部自带全部运行时与资源，不需要附带任何目录。单文件版启动时会把内容解压到系统临时目录，首次启动比目录版慢 1–2 秒；macOS 仍保留 `.app`，以便有正常的 Dock 图标和 Finder 体验。
 
 产物未签名：macOS 首次打开如被 Gatekeeper 拦截，可右键 → 打开；Linux 需要系统已安装 GL / xcb 运行库。
 

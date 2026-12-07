@@ -38,7 +38,8 @@ def _run(args: list[str], timeout: int = 10) -> str:
     kwargs: dict = {
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
-        "text": True,
+        # 固定 UTF-8：打包版裁掉了 CJK codecs，中文 Windows 的 cp936 会解码失败
+        "encoding": "utf-8",
         "errors": "replace",
         "timeout": timeout,
     }

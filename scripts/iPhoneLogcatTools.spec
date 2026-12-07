@@ -23,6 +23,15 @@ EXCLUDES = [
     "ssl",
     "decimal",
     "lzma",
+    "unicodedata",
+    "_codecs_cn",
+    "_codecs_jp",
+    "_codecs_kr",
+    "_codecs_hk",
+    "_codecs_tw",
+    # hashlib 有纯 Python 后端（3.9 / 3.12 / 3.14 均可回退），去掉 OpenSSL 依赖可省 4.7MB；
+    # adb 下载走系统 curl，因此打包版不需要 ssl / hashlib 的 OpenSSL 后端
+    "_hashlib",
     "PySide6.QtQml",
     "PySide6.QtQuick",
     "PySide6.QtQuickWidgets",
@@ -108,9 +117,26 @@ DROP_PLUGIN_MARKERS = (
 )
 
 
+# 各平台只需要原生平台插件 + 离屏插件（CI 冒烟测试用），其他平台的一律不带
+_PLATFORM_PLUGINS = {
+    "darwin": {"libqcocoa.dylib", "libqoffscreen.dylib"},
+    "win32": {"qwindows.dll", "qoffscreen.dll"},
+    "linux": {"libqxcb.so", "libqoffscreen.so"},
+}
+
+
 def _should_drop(path: str) -> bool:
     """根据路径判断该二进制/数据文件是否应当剔除。"""
     normalized = path.replace("\\", "/")
+    if "/plugins/" in normalized:
+        name = normalized.rsplit("/", 1)[-1].lower()
+        if "/platforms/" in normalized:
+            # 编译机只收集本平台插件，这里再排除用不到的 minimal/wayland/android 等
+            return name not in _PLATFORM_PLUGINS.get(sys.platform, set())
+        # 虚拟键盘、触摸、系统风格、图片格式：界面用 Fusion + PNG，全部不需要
+        for marker in ("platforminputcontexts/", "generic/", "styles/", "imageformats/"):
+            if f"/plugins/{marker}" in normalized or normalized.startswith(marker):
+                return True
     for name in DROP_FRAMEWORKS:
         if f"{name}.framework" in normalized:
             return True
@@ -120,8 +146,8 @@ def _should_drop(path: str) -> bool:
     # Qt 多语言翻译文件，中文界面用不到
     if "/Qt/translations/" in normalized:
         return True
-    # 排除 ssl 模块后，libssl 也没有存在的必要（libcrypto 仍被 hashlib 使用，保留）
-    if "libssl" in normalized:
+    # 不联网、adb 下载走系统 curl，openssl 两个动态库都可以去掉
+    if "libssl" in normalized or "libcrypto" in normalized:
         return True
     # 项目不使用 zstandard，libzstd 也未被任何打包二进制链接
     if "libzstd" in normalized:
@@ -149,15 +175,13 @@ a.datas = [item for item in a.datas if not _should_drop(item[0])]
 
 pyz = PYZ(a.pure, a.zipped_data)
 
-exe = EXE(
-    pyz,
-    a.scripts,
-    [],
-    exclude_binaries=True,
+# macOS 保留 .app（Dock 图标需要）；Windows/Linux 打成单文件，不产生额外目录
+onefile = sys.platform != "darwin"
+exe_kwargs = dict(
     name=NAME,
     debug=False,
     bootloader_ignore_signals=False,
-    strip=False,
+    strip=True,
     upx=False,
     console=False,
     # Windows 的 EXE 图标；macOS 由下面的 BUNDLE 写入 .icns
@@ -165,17 +189,24 @@ exe = EXE(
     disable_windowed_traceback=False,
 )
 
-coll = COLLECT(
-    exe,
-    a.binaries,
-    a.zipfiles,
-    a.datas,
-    strip=False,
-    upx=False,
-    name=NAME,
-)
+if onefile:
+    exe = EXE(
+        pyz, a.scripts, a.binaries, a.zipfiles, a.datas, [],
+        exclude_binaries=False, **exe_kwargs
+    )
+else:
+    exe = EXE(pyz, a.scripts, [], exclude_binaries=True, **exe_kwargs)
+    coll = COLLECT(
+        exe,
+        a.binaries,
+        a.zipfiles,
+        a.datas,
+        strip=True,
+        upx=False,
+        name=NAME,
+    )
 
-if sys.platform == "darwin":
+if sys.platform == "darwin" and not onefile:
     app = BUNDLE(
         coll,
         name=f"{NAME}.app",

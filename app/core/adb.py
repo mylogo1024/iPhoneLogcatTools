@@ -6,14 +6,18 @@ import re
 import shutil
 import subprocess
 import sys
-from typing import Iterable
+import tempfile
+from typing import Callable, Iterable
+import urllib.request
+import zipfile
 
 
 def _run(args: list[str], timeout: int = 8) -> subprocess.CompletedProcess[str]:
     kwargs: dict = {
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
-        "text": True,
+        # 固定 UTF-8：打包裁剪掉了 CJK codecs，中文 Windows 的 cp936 会解码失败
+        "encoding": "utf-8",
         "errors": "replace",
         "timeout": timeout,
     }
@@ -50,7 +54,8 @@ def find_adb() -> str:
     for candidate in candidates:
         if candidate.is_file():
             return str(candidate.resolve())
-    return ""
+    managed = managed_adb_path()
+    return managed if managed else ""
 
 
 def list_devices(adb_path: str) -> list[str]:
@@ -162,3 +167,140 @@ def resolve_packages(
 
     # 返回全部进程映射，包名列对所有行都可见；筛选由模型统一处理
     return names
+
+
+# 官方 Platform-Tools 压缩包，按当前操作系统选择
+_ADB_ARCHIVES = {
+    "darwin": "platform-tools-latest-darwin.zip",
+    "win32": "platform-tools-latest-windows.zip",
+    "linux": "platform-tools-latest-linux.zip",
+}
+
+
+def managed_adb_dir() -> Path:
+    """工具自己管理的 adb 存放目录，不写进程序安装目录。"""
+    if sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    elif os.name == "nt":
+        base = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
+    else:
+        base = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+    return base / "iPhoneLogcatTools" / "adb"
+
+
+def managed_adb_path() -> str:
+    executable = "adb.exe" if os.name == "nt" else "adb"
+    path = managed_adb_dir() / executable
+    if not path.is_file():
+        return ""
+    # 校验失败的残留文件不能当成可用工具，否则下次启动永远不会重试
+    try:
+        result = _run([str(path), "version"], timeout=4)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if result.returncode != 0 or "Android Debug Bridge" not in (
+        result.stdout + result.stderr
+    ):
+        return ""
+    return str(path)
+
+
+def _fetch_archive(url: str, target: Path, progress: Callable[[int, int], None] | None) -> None:
+    """优先用系统 curl：打包版为了体积不含 ssl 模块，urllib 的 HTTPS 会失效。"""
+    curl = shutil.which("curl")
+    if curl:
+        if progress:
+            progress(0, 0)
+        kwargs: dict = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": 240,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        result = subprocess.run(
+            [
+                curl, "-fL", "--silent", "--show-error",
+                "--retry", "2", "--connect-timeout", "15", "--max-time", "180",
+                "-o", str(target), url,
+            ],
+            **kwargs,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"下载失败：{(result.stderr or '').strip()[:200]}")
+        if not target.is_file() or not target.stat().st_size:
+            raise RuntimeError("下载到的内容为空，请检查网络后重试。")
+        if progress:
+            size = target.stat().st_size
+            progress(size, size)
+        return
+
+    # 源码运行时没有 curl 的兜底路径
+    with urllib.request.urlopen(url, timeout=30) as response, target.open("wb") as out:
+        total = int(response.headers.get("Content-Length") or 0)
+        received = 0
+        while True:
+            chunk = response.read(256 * 1024)
+            if not chunk:
+                break
+            out.write(chunk)
+            received += len(chunk)
+            if progress:
+                progress(received, total)
+        if not received:
+            raise RuntimeError("下载到的内容为空，请检查网络后重试。")
+
+
+def download_adb(progress: Callable[[int, int], None] | None = None) -> str:
+    """从 Google 官方源下载平台对应的 adb，校验后返回可执行文件路径。"""
+    archive = _ADB_ARCHIVES.get(sys.platform)
+    if not archive:
+        raise RuntimeError(f"当前平台不支持自动下载 adb：{sys.platform}")
+
+    executable = "adb.exe" if os.name == "nt" else "adb"
+    members = [f"platform-tools/{executable}"]
+    if os.name == "nt":
+        # Windows 版 adb.exe 依赖同目录下的这两个 DLL
+        members += ["platform-tools/AdbWinApi.dll", "platform-tools/AdbWinUsbApi.dll"]
+
+    target_dir = managed_adb_dir()
+    url = f"https://dl.google.com/android/repository/{archive}"
+    with tempfile.TemporaryDirectory(prefix="ilogcat-adb-") as tmp:
+        archive_path = Path(tmp) / archive
+        stage = Path(tmp) / "stage"
+        stage.mkdir()
+        _fetch_archive(url, archive_path, progress)
+        try:
+            with zipfile.ZipFile(archive_path) as bundle:
+                names = set(bundle.namelist())
+                missing = [name for name in members if name not in names]
+                if missing:
+                    raise RuntimeError("官方压缩包缺少文件：" + ", ".join(missing))
+                for member in members:
+                    (stage / Path(member).name).write_bytes(bundle.read(member))
+        except zipfile.BadZipFile as exc:
+            raise RuntimeError("下载的内容不是有效的压缩包，请检查网络后重试。") from exc
+
+        # 先在临时目录校验，通过后才落到受管目录；失败不留残余文件
+        staged = stage / executable
+        if os.name != "nt":
+            staged.chmod(0o755)
+        try:
+            result = _run([str(staged), "version"], timeout=8)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError("adb 已下载但无法执行，请检查系统防护软件是否拦截。") from exc
+        if result.returncode != 0 or "Android Debug Bridge" not in (
+            result.stdout + result.stderr
+        ):
+            detail = (result.stdout + result.stderr).strip()[:200]
+            raise RuntimeError(f"adb 校验失败：{detail}")
+
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for member in members:
+            target = target_dir / Path(member).name
+            if target.exists():
+                target.unlink()
+            shutil.move(str(stage / Path(member).name), str(target))
+    return str(target_dir / executable)

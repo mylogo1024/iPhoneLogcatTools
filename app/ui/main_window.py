@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import os
 from pathlib import Path
 import sys
 import time
@@ -40,6 +41,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QButtonGroup,
+    QCheckBox,
     QComboBox,
     QCompleter,
     QFileDialog,
@@ -87,12 +89,15 @@ from ..core.log_model import (
     PROCESS_FORMAT_PACKAGE_PID,
     LogModel,
 )
+from ..core.environment import EnvironmentManager
 from ..core.logcat_worker import LogcatSignals, LogcatWorker
 from ..core.saved_queries import decode as decode_saved
 from ..core.saved_queries import encode as encode_saved
 from ..core.saved_queries import remove as remove_saved
 from ..core.saved_queries import upsert as upsert_saved
 from ..core.tasks import (
+    AdbDownloadSignals,
+    AdbDownloadWorker,
     AppListSignals,
     AppListWorker,
     DeviceListSignals,
@@ -603,6 +608,16 @@ class MainWindow(QMainWindow):
         # 设备/平台切换时递增，使在途的后台结果自动失效
         self._app_token = 0
         self._resolve_token = 0
+        self._adb_download_worker: AdbDownloadWorker | None = None
+        # 不挂到窗口：下载可能在退出时仍在跑，不能随窗口一起被销毁
+        app_instance = QApplication.instance()
+        self._adb_download_signals = AdbDownloadSignals(app_instance)
+        self._adb_download_signals.progress.connect(self.on_adb_download_progress)
+        self._adb_download_signals.succeeded.connect(self.on_adb_download_succeeded)
+        self._adb_download_signals.failed.connect(self.on_adb_download_failed)
+        self._adb_download_warned = False
+        self._adb_download_failed = False
+        self._env_check_shown = False
         self._save_worker: SaveWorker | None = None
         self._save_signals = SaveSignals(self)
         self._save_signals.succeeded.connect(self.on_save_succeeded)
@@ -659,6 +674,7 @@ class MainWindow(QMainWindow):
         self._device_timer.start()
         self._pid_timer.start()
         self.update_status()
+        self._check_environment()
 
     def _build_ui(self) -> None:
         central = QWidget(self)
@@ -1220,7 +1236,7 @@ class MainWindow(QMainWindow):
             self.device_combo.addItem(device)
 
         self.on_wrap_changed(self.wrap_action.isChecked())
-        self.on_platform_changed(platform, persist=False)
+        self.on_platform_changed(platform, persist=False, check_env=False)
 
         # 平台恢复会清空搜索框，所以上次查询放到最后再放回去
         last_query = self.settings.value("search_last", "", str).strip()
@@ -1274,6 +1290,17 @@ class MainWindow(QMainWindow):
         if getattr(self, "_shutting_down", False):
             return
         self._shutting_down = True
+        if self._adb_download_worker is not None:
+            # 下载最长几分钟，退出时可能还没结束；先断开到窗口的槽再销毁窗口
+            for signal in (
+                self._adb_download_signals.progress,
+                self._adb_download_signals.succeeded,
+                self._adb_download_signals.failed,
+            ):
+                try:
+                    signal.disconnect()
+                except RuntimeError:
+                    pass
         self.flush_pending()
         self._rate_timer.stop()
         self._device_timer.stop()
@@ -1298,7 +1325,9 @@ class MainWindow(QMainWindow):
         else:
             self._tool_paths[PLATFORM_ANDROID] = current
 
-    def on_platform_changed(self, text: str, persist: bool = True) -> None:
+    def on_platform_changed(
+        self, text: str, persist: bool = True, check_env: bool = True
+    ) -> None:
         if persist and text == self.platform:
             # 重复点击已选平台时不要清空筛选条件
             self.platform_buttons[self.platform].setChecked(True)
@@ -1353,6 +1382,8 @@ class MainWindow(QMainWindow):
             "iOS 模式下大字段常显示为 <private>，属于系统隐私策略。" if is_ios else "",
             6000,
         )
+        if check_env:
+            self._check_environment()
 
     def choose_tool(self) -> None:
         if self.platform == PLATFORM_IOS:
@@ -1848,6 +1879,117 @@ class MainWindow(QMainWindow):
         """「✕」按钮：不打开弹窗直接清除应用筛选。"""
         self.app_button.clear_selection()
         self.clear_app_button.hide()
+
+    def _check_environment(self) -> None:
+        """打开后先检测当前平台依赖，缺失时让用户选择自动下载或手动指定。"""
+        if (
+            self._env_check_shown
+            or os.environ.get("ILOGCAT_SKIP_ADB_DOWNLOAD")
+            or not self.settings.value("env_check_enabled", True, bool)
+            or self._adb_download_worker is not None
+        ):
+            return
+        manager = EnvironmentManager(
+            self.platform, current_path=self._tool_paths.get(self.platform, "")
+        )
+        missing = manager.missing()
+        if not missing:
+            return
+        self._env_check_shown = True
+
+        names = "、".join(status.label for status in missing)
+        hints = "\n".join(dict.fromkeys(status.hint for status in missing))
+        box = QMessageBox(self)
+        box.setWindowTitle("环境检测")
+        box.setText(
+            f"当前未检测到：{names}。\n\n{hints}\n\n"
+            "可以选择让本软件下载可自动补齐的依赖，或自己指定已有的工具路径。"
+        )
+        auto_button = (
+            box.addButton("自动下载并配置", QMessageBox.AcceptRole)
+            if any(status.downloadable for status in missing)
+            else None
+        )
+        if auto_button is not None and self._adb_download_failed:
+            # 本次会话已经下载失败，再点也没有效果，禁用避免假按钮
+            auto_button.setEnabled(False)
+        manual_button = box.addButton("手动指定路径", QMessageBox.ActionRole)
+        box.addButton("稍后再说", QMessageBox.RejectRole)
+        no_ask = QCheckBox("以后不再提示", box)
+        box.setCheckBox(no_ask)
+        box.exec()
+        if no_ask.isChecked():
+            self.settings.setValue("env_check_enabled", False)
+            self.settings.sync()
+        clicked = box.clickedButton()
+        if clicked is auto_button:
+            self._maybe_auto_download_adb()
+        elif clicked is manual_button:
+            self.choose_tool()
+
+    def _maybe_auto_download_adb(self) -> None:
+        """用户确认后，后台下载官方 Platform-Tools。"""
+        if (
+            self.platform != PLATFORM_ANDROID
+            or self.capturing
+            or self._adb_download_worker is not None
+            or self._adb_download_failed
+            or os.environ.get("ILOGCAT_SKIP_ADB_DOWNLOAD")
+        ):
+            return
+        # 下载好的副本被删掉时要能重新下载，不能只看一次性布尔标记
+        downloaded = self.settings.value("adb_downloaded_path", "", str)
+        if downloaded and Path(downloaded).is_file():
+            return
+        tool = self.adb_edit.text().strip()
+        if tool and Path(tool).is_file():
+            return
+        self._adb_download_worker = AdbDownloadWorker(self._adb_download_signals)
+        self.status_bar.showMessage("未检测到 adb，正在从 Google 官方源下载…")
+        self.thread_pool.start(self._adb_download_worker)
+
+    @Slot(int, int)
+    def on_adb_download_progress(self, done: int, total: int) -> None:
+        if total > 0:
+            self.status_bar.showMessage(f"正在下载 adb：{done * 100 // total}%")
+        else:
+            self.status_bar.showMessage("正在从 Google 官方源下载 adb，请稍候…")
+
+    @Slot(str)
+    def on_adb_download_succeeded(self, path: str) -> None:
+        self._adb_download_worker = None
+        self._tool_paths[PLATFORM_ANDROID] = path
+        self.settings.setValue("adb_path", path)
+        self.settings.setValue("adb_downloaded_path", path)
+        self.settings.sync()
+        if self.platform != PLATFORM_ANDROID:
+            # 下载期间切到了 iOS：只记住结果，不能覆盖 iOS 工具路径
+            return
+        current = self.adb_edit.text().strip()
+        if self.capturing and current and Path(current).is_file():
+            # 采集已用当前路径启动，不能在半途把输入框换成另一个 adb
+            self.status_bar.showMessage(f"adb 已自动下载（当前采集中，暂不切换）：{path}", 8000)
+            return
+        self.adb_edit.setText(path)
+        self.adb_edit.setCursorPosition(0)
+        self.status_bar.showMessage(f"adb 已自动下载：{path}", 8000)
+        self.refresh_devices(silent=True)
+        self.resolve_packages()
+        self.refresh_apps(force=True)
+
+    @Slot(str)
+    def on_adb_download_failed(self, message: str) -> None:
+        self._adb_download_worker = None
+        self._adb_download_failed = True
+        if self._adb_download_warned:
+            return
+        self._adb_download_warned = True
+        QMessageBox.warning(
+            self,
+            "adb 自动下载失败",
+            f"{message}\n\n可以点工具栏 adb 输入框旁的「浏览」手动选择，"
+            "下次启动会自动重试。",
+        )
 
     def refresh_apps(self, force: bool = False) -> None:
         """后台拉取 Android 已安装应用（iOS 依赖日志中出现的进程名）。"""

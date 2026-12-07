@@ -73,8 +73,8 @@ jobs:
         run: |
           case "$RUNNER_OS" in
             macOS) exe="dist/iPhoneLogcatTools.app/Contents/MacOS/iPhoneLogcatTools" ;;
-            Windows) exe="dist/iPhoneLogcatTools/iPhoneLogcatTools.exe" ;;
-            *) exe="dist/iPhoneLogcatTools/iPhoneLogcatTools" ;;
+            Windows) exe="dist/iPhoneLogcatTools.exe" ;;
+            *) exe="dist/iPhoneLogcatTools" ;;
           esac
           "$exe" --version
           "$exe" --self-test
@@ -86,7 +86,7 @@ jobs:
             ditto -c -k --sequesterRsrc --keepParent "dist/iPhoneLogcatTools.app" \
               "upload/iPhoneLogcatTools-${{ matrix.artifact }}.zip"
           elif [ "$RUNNER_OS" = "Windows" ]; then
-            python -c "import shutil; shutil.make_archive('upload/iPhoneLogcatTools-${{ matrix.artifact }}', 'zip', root_dir='dist', base_dir='iPhoneLogcatTools')"
+            python -c "import zipfile; z=zipfile.ZipFile('upload/iPhoneLogcatTools-${{ matrix.artifact }}.zip','w',zipfile.ZIP_DEFLATED); z.write('dist/iPhoneLogcatTools.exe','iPhoneLogcatTools.exe'); z.close()"
           else
             tar -C dist -czf "upload/iPhoneLogcatTools-${{ matrix.artifact }}.tar.gz" iPhoneLogcatTools
           fi

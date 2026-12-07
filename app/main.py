@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gc
+import os
 from pathlib import Path
 import signal
 import sys
@@ -109,7 +110,21 @@ def main() -> int:
 
     if "--self-test" in sys.argv[1:]:
         # CI 冒烟测试：真实构造 QApplication + 主窗口，能发现打包漏插件等问题。
-        # 不调用 close()，避免冒烟测试把默认配置写进用户（或 CI runner）的真实设置。
+        # 不调用 close()，避免冒烟测试把默认配置写进用户（或 CI runner）的真实设置；
+        # 也不在 CI 里下载 adb。
+        os.environ["ILOGCAT_SKIP_ADB_DOWNLOAD"] = "1"
+        # 顺带验证中文检索与正则可用（用于发现 stdlib 裁剪过度）
+        from .core.log_entry import parse_logcat_line
+        from .core.log_model import LogModel
+
+        model = LogModel(capacity=8)
+        model.append_entries(
+            [parse_logcat_line("11-27 12:00:00.001 100 100 I Tag: 中文日志 crash", 0)]
+        )
+        if model.find("中文日志") < 0 or model.set_query("msg:/crash|missing/"):
+            raise RuntimeError("self-test: 中文或正则检索失败")
+        if model.rowCount() != 1:
+            raise RuntimeError("self-test: 查询过滤结果异常")
         MainWindow()
         print("self-test ok")
         return 0

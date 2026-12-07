@@ -4,7 +4,13 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QRunnable, Signal, Slot
 
-from .adb import list_devices, list_packages, looks_like_process, resolve_packages
+from .adb import (
+    download_adb,
+    list_devices,
+    list_packages,
+    looks_like_process,
+    resolve_packages,
+)
 from .ios import IOSTools, list_ios_devices
 from .log_entry import LogEntry
 
@@ -102,6 +108,32 @@ class AppListWorker(QRunnable):
             processes = resolve_packages(self._adb_path, self._serial, ["all"]).values()
             names = [name for name in processes if looks_like_process(name)]
         self.signals.listed.emit(self._token, sorted(set(names)))
+
+
+class AdbDownloadSignals(QObject):
+    progress = Signal(int, int)
+    succeeded = Signal(str)
+    failed = Signal(str)
+
+
+class AdbDownloadWorker(QRunnable):
+    """首次启动时在后台下载官方 adb，不阻塞界面。"""
+
+    def __init__(self, signals: AdbDownloadSignals | None = None) -> None:
+        super().__init__()
+        self.setAutoDelete(False)
+        self.signals = signals or AdbDownloadSignals()
+
+    @Slot()
+    def run(self) -> None:
+        try:
+            path = download_adb(
+                lambda done, total: self.signals.progress.emit(done, total)
+            )
+        except Exception as exc:
+            self.signals.failed.emit(str(exc))
+            return
+        self.signals.succeeded.emit(path)
 
 
 class DeviceListSignals(QObject):
